@@ -425,7 +425,12 @@ where
             None
         };
 
-        let eth_api = ctx.eth_api_builder().with_rpc_converter(rpc_converter).build_inner();
+        let blocking_task_pool = ctx.components.task_executor().rpc_pool().clone();
+        let eth_api = ctx
+            .eth_api_builder()
+            .with_rpc_converter(rpc_converter)
+            .blocking_task_pool(blocking_task_pool)
+            .build_inner();
 
         Ok(BaseEthApi::new(
             eth_api,

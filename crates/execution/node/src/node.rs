@@ -66,7 +66,7 @@ use reth_rpc_server_types::RethRpcModule;
 use reth_tracing::tracing::{debug, info};
 use reth_transaction_pool::{
     EthPoolTransaction, PoolPooledTx, PoolTransaction, TransactionPool,
-    TransactionValidationTaskExecutor, blobstore::DiskFileBlobStore,
+    TransactionValidationTaskExecutor, blobstore::NoopBlobStore,
 };
 use reth_trie_common::KeccakKeyHasher;
 use serde::de::DeserializeOwned;
@@ -879,7 +879,7 @@ where
     T: EthPoolTransaction<Consensus = TxTy<Node::Types>> + BasePooledTx + TimestampedTransaction,
     Evm: ConfigureEvm<Primitives = PrimitivesTy<Node::Types>> + Clone + 'static,
 {
-    type Pool = BaseTransactionPool<Node::Provider, DiskFileBlobStore, Evm, T, BaseOrdering<T>>;
+    type Pool = BaseTransactionPool<Node::Provider, NoopBlobStore, Evm, T, BaseOrdering<T>>;
 
     async fn build_pool(
         self,
@@ -895,12 +895,11 @@ where
             ..
         } = self;
 
-        let blob_store = reth_node_builder::components::create_blob_store(ctx)?;
+        let blob_store = NoopBlobStore::default();
         let validator =
             TransactionValidationTaskExecutor::eth_builder(ctx.provider().clone(), evm_config)
                 .no_eip4844()
                 .with_max_tx_input_bytes(ctx.config().txpool.max_tx_input_bytes)
-                .kzg_settings(ctx.kzg_settings()?)
                 .set_tx_fee_cap(ctx.config().rpc.rpc_tx_fee_cap)
                 .with_max_tx_gas_limit(ctx.config().txpool.max_tx_gas_limit)
                 .with_minimum_priority_fee(ctx.config().txpool.minimum_priority_fee)

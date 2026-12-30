@@ -42,7 +42,23 @@ use crate::{
     actors::{BlockStream, NetworkInboundData, QueuedUnsafePayloadGossipClient},
 };
 
-const DERIVATION_PROVIDER_CACHE_SIZE: usize = 1024;
+/// Default cache size for L1/L2 derivation providers (entries per LRU cache).
+const DEFAULT_DERIVATION_PROVIDER_CACHE_SIZE: usize = 64;
+
+/// Optional environment variable overriding the derivation provider cache size.
+const DERIVATION_PROVIDER_CACHE_SIZE_ENV: &str = "BASE_DERIVATION_PROVIDER_CACHE_SIZE";
+
+fn parse_derivation_provider_cache_size(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_DERIVATION_PROVIDER_CACHE_SIZE)
+}
+
+fn derivation_provider_cache_size() -> usize {
+    parse_derivation_provider_cache_size(
+        std::env::var(DERIVATION_PROVIDER_CACHE_SIZE_ENV).ok().as_deref(),
+    )
+}
 
 #[derive(Debug)]
 enum ConfiguredEngineReceiver<E: EngineClient + 'static> {
@@ -177,14 +193,14 @@ impl RollupNode {
     ) -> StatefulAttributesBuilder<PrefetchedChainProvider, AlloyL2ChainProvider> {
         let l1_fallback_provider = AlloyChainProvider::new_with_trust(
             self.sequencer_l1_provider.clone(),
-            DERIVATION_PROVIDER_CACHE_SIZE,
+            derivation_provider_cache_size(),
             self.l1_config.trust_rpc,
         );
         let l1_derivation_provider = PrefetchedChainProvider::new(origin_rx, l1_fallback_provider);
         let l2_derivation_provider = AlloyL2ChainProvider::new_with_trust(
             self.l2_provider.clone(),
             Arc::clone(&self.config),
-            DERIVATION_PROVIDER_CACHE_SIZE,
+            derivation_provider_cache_size(),
             self.l2_trust_rpc,
         );
 
@@ -203,13 +219,13 @@ impl RollupNode {
         // Create the caching L1/L2 EL providers for derivation.
         let l1_derivation_provider = AlloyChainProvider::new_with_trust(
             self.l1_config.engine_provider.clone(),
-            DERIVATION_PROVIDER_CACHE_SIZE,
+            derivation_provider_cache_size(),
             self.l1_config.trust_rpc,
         );
         let l2_derivation_provider = AlloyL2ChainProvider::new_with_trust(
             self.l2_provider.clone(),
             Arc::clone(&self.config),
-            DERIVATION_PROVIDER_CACHE_SIZE,
+            derivation_provider_cache_size(),
             self.l2_trust_rpc,
         );
 
@@ -638,5 +654,32 @@ impl RollupNode {
             ]
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod derivation_cache_size_tests {
+    use super::*;
+
+    #[test]
+    fn parses_derivation_provider_cache_size_env() {
+        assert_eq!(
+            parse_derivation_provider_cache_size(None),
+            DEFAULT_DERIVATION_PROVIDER_CACHE_SIZE
+        );
+        assert_eq!(
+            parse_derivation_provider_cache_size(Some("")),
+            DEFAULT_DERIVATION_PROVIDER_CACHE_SIZE
+        );
+        assert_eq!(
+            parse_derivation_provider_cache_size(Some("0")),
+            DEFAULT_DERIVATION_PROVIDER_CACHE_SIZE
+        );
+        assert_eq!(
+            parse_derivation_provider_cache_size(Some("abc")),
+            DEFAULT_DERIVATION_PROVIDER_CACHE_SIZE
+        );
+        assert_eq!(parse_derivation_provider_cache_size(Some("128")), 128);
+        assert_eq!(parse_derivation_provider_cache_size(Some(" 32 ")), 32);
     }
 }

@@ -38,8 +38,14 @@ impl EngineRuntime {
     /// `--engine.account-worker-count`, `--engine.prewarming-threads`, and
     /// `--cpu-cores`) configure the underlying runtime pools.
     pub fn config(engine: &EngineArgs) -> RuntimeConfig {
+        let (storage_threads, state_trie_overlay_worker_threads) = match engine.cpu_cores {
+            Some(cores) => (Some(cores.get().min(16)), Some(cores.get().min(4))),
+            None => (None, None),
+        };
         let config = RuntimeConfig::default().with_rayon(RayonConfig {
             reserved_cpu_cores: engine.reserved_cpu_cores,
+            storage_threads,
+            state_trie_overlay_worker_threads,
             proof_storage_worker_threads: engine.storage_worker_count,
             proof_account_worker_threads: engine.account_worker_count,
             prewarming_threads: engine.prewarming_threads,
@@ -54,6 +60,11 @@ impl EngineRuntime {
 
     /// Builds a [`CliRunner`] whose runtime pools are sized from parsed [`EngineArgs`].
     pub fn try_cli_runner(engine: &EngineArgs) -> Result<CliRunner, RuntimeBuildError> {
+        if let Some(cpu_cores) = engine.cpu_cores
+            && std::env::var_os("RAYON_NUM_THREADS").is_none()
+        {
+            let _ = rayon::ThreadPoolBuilder::new().num_threads(cpu_cores.get()).build_global();
+        }
         CliRunner::try_with_runtime_config(Self::config(engine))
     }
 }
@@ -290,7 +301,8 @@ impl ExecutionNodeRuntimeConfig {
         let data_dir = self.node_config.datadir();
         let db_path = data_dir.db();
         info!(target: "reth::cli", path = ?db_path, "Opening database");
-        let database = init_db(db_path, self.node_config.db.database_args())?.with_metrics();
+        let database = init_db(db_path, self.node_config.db.database_args())?
+            .with_metrics_if(self.node_config.db.metrics_enabled());
 
         let builder = NodeBuilder::new(self.node_config)
             .with_database(database)
@@ -552,5 +564,30 @@ mod tests {
         assert_eq!(config.rayon.proof_account_worker_threads, None);
         assert_eq!(config.rayon.prewarming_threads, None);
         assert_eq!(config.rayon.cpu_threads, None);
+    }
+}
+
+#[cfg(test)]
+mod engine_runtime_tests {
+    use std::num::NonZeroUsize;
+
+    use super::*;
+
+    #[test]
+    fn engine_runtime_config_scales_pools_with_cpu_cores() {
+        let mut engine = EngineArgs::default();
+        let default_cfg = EngineRuntime::config(&engine);
+        assert_eq!(default_cfg.rayon.storage_threads, None);
+        assert_eq!(default_cfg.rayon.state_trie_overlay_worker_threads, None);
+
+        engine.cpu_cores = NonZeroUsize::new(2);
+        let low_cfg = EngineRuntime::config(&engine);
+        assert_eq!(low_cfg.rayon.storage_threads, Some(2));
+        assert_eq!(low_cfg.rayon.state_trie_overlay_worker_threads, Some(2));
+
+        engine.cpu_cores = NonZeroUsize::new(32);
+        let capped_cfg = EngineRuntime::config(&engine);
+        assert_eq!(capped_cfg.rayon.storage_threads, Some(16));
+        assert_eq!(capped_cfg.rayon.state_trie_overlay_worker_threads, Some(4));
     }
 }

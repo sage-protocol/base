@@ -6,7 +6,7 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -305,6 +305,9 @@ pub struct BaseTransactionPool<
     validity_readmission: Arc<RwLock<ValidityReadmissionGuard>>,
     /// Acquire-only fast-path flag mirroring whether the guard is non-empty.
     validity_readmission_non_empty: Arc<AtomicBool>,
+    /// Number of lane-store validations currently in flight between
+    /// `validation_snapshot` and admission completion.
+    in_flight_lane_validations: Arc<AtomicUsize>,
     /// Serializes pool admission with deadline eviction, state-diff
     /// invalidation and guard maintenance, so a same-nonce submission cannot
     /// race a sweep. Validation itself remains outside this lock.
@@ -374,6 +377,7 @@ where
             block_expiry: Arc::clone(&self.block_expiry),
             validity_readmission: Arc::clone(&self.validity_readmission),
             validity_readmission_non_empty: Arc::clone(&self.validity_readmission_non_empty),
+            in_flight_lane_validations: Arc::clone(&self.in_flight_lane_validations),
             protocol_admission_lock: Arc::clone(&self.protocol_admission_lock),
             protocol_fee_update_lock: Arc::clone(&self.protocol_fee_update_lock),
             protocol_fee_update_released: Arc::clone(&self.protocol_fee_update_released),
@@ -437,6 +441,7 @@ where
             block_expiry: Arc::new(RwLock::new(crate::BlockExpiryIndex::new())),
             validity_readmission: Arc::new(RwLock::new(ValidityReadmissionGuard::new())),
             validity_readmission_non_empty: Arc::new(AtomicBool::new(false)),
+            in_flight_lane_validations: Arc::new(AtomicUsize::new(0)),
             protocol_admission_lock: Arc::new(Mutex::new(B256Set::default())),
             protocol_fee_update_lock: Arc::new(Mutex::new(())),
             protocol_fee_update_released: Arc::new(Notify::new()),
@@ -1897,6 +1902,16 @@ where
     where
         Client: StateProviderFactory,
     {
+        struct InFlightValidationGuard(Arc<AtomicUsize>);
+        impl Drop for InFlightValidationGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.in_flight_lane_validations.fetch_add(1, Ordering::SeqCst);
+        let _in_flight_guard =
+            InFlightValidationGuard(Arc::clone(&self.in_flight_lane_validations));
+
         let Some(snapshot) = self.validation_snapshot(store) else {
             return Err(PoolError::other(
                 *transaction.hash(),
@@ -2911,6 +2926,14 @@ where
 
     fn invalidate_all_tracked(&self, cause: InvalidationCause) -> usize {
         self.invalidate_all_tracked_transactions(cause).len()
+    }
+
+    fn state_diff_active(&self) -> bool {
+        self.in_flight_lane_validations.load(Ordering::SeqCst) > 0
+            || !self.guard.read().is_empty()
+            || !self.sidecar.pool.read().is_empty()
+            || !self.validity.pool.read().is_empty()
+            || !self.validator().validator().allowlisted_validations_empty()
     }
 
     fn deep_feed_active(&self) -> bool {

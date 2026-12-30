@@ -14,7 +14,7 @@ use reth_tracing::{Layers, TracingGuards};
 use tracing::{info, warn};
 
 use crate::{
-    Cli, Commands,
+    Cli, Commands, EngineRuntime,
     commands::{MaintenanceCommand, RethMaintenanceSubcommand},
 };
 
@@ -61,7 +61,10 @@ where
     ) -> Result<()> {
         let runner = match self.runner.take() {
             Some(runner) => runner,
-            None => CliRunner::try_default_runtime()?,
+            None => match &self.cli.command {
+                Commands::Node(command) => EngineRuntime::try_cli_runner(&command.engine)?,
+                _ => CliRunner::try_default_runtime()?,
+            },
         };
 
         // add network name to logs dir
@@ -73,9 +76,15 @@ where
 
         self.init_tracing(&runner)?;
 
-        // `proofs` has no metrics endpoint to run upkeep. Installing a recorder here would
-        // retain histogram samples for the entire backfill.
-        if !matches!(self.cli.command, Commands::BaseProofs(_)) {
+        // Only install the global Prometheus recorder when a metrics exporter is configured.
+        // Without an exporter running upkeep, histogram samples accumulate in memory without bound.
+        let metrics_enabled = match &self.cli.command {
+            Commands::Node(command) => {
+                command.metrics.prometheus.is_some() || command.metrics.push_gateway_url.is_some()
+            }
+            _ => false,
+        };
+        if metrics_enabled {
             install_prometheus_recorder();
         }
 
