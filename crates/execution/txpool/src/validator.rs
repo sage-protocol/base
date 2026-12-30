@@ -464,6 +464,12 @@ impl<Client, Tx, Evm> BaseTransactionValidator<Client, Tx, Evm> {
         }
     }
 
+    /// Returns `true` when no allowlisted payers have unconsumed validations.
+    #[must_use]
+    pub fn allowlisted_validations_empty(&self) -> bool {
+        self.allowlisted_validations.read().is_empty()
+    }
+
     /// Resets classification tracking after a state-diff feed gap.
     pub fn clear_limit_classes(&self) {
         self.allowlisted_validations.write().clear();

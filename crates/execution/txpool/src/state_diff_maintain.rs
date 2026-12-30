@@ -58,6 +58,12 @@ pub trait StateDiffInvalidation: Clone + Send + Sync + 'static {
     /// the flush to `cause`.
     fn invalidate_all_tracked(&self, cause: InvalidationCause) -> usize;
 
+    /// Whether the pool has any tracked transactions or in-flight validations
+    /// that require scanning canonical state diffs.
+    fn state_diff_active(&self) -> bool {
+        true
+    }
+
     /// Whether a deep commit has any validity hash or guard entry to reconcile.
     fn deep_feed_active(&self) -> bool {
         false
@@ -121,6 +127,9 @@ pub async fn maintain_state_diff_invalidation<P, N>(
                 pool.record_deep_commit_mined(number, block.hash(), tx_hashes);
             }
             pool.note_deep_commit_tip(committed_block, committed_tip.hash());
+        }
+        if !pool.state_diff_active() {
+            continue;
         }
         let diffs = AccountStateDiff::collect(&committed.execution_outcome().bundle);
         if diffs.is_empty() {
@@ -270,5 +279,71 @@ mod tests {
         let bundle = bundle(vec![(address, account(Some(info(100, 0)), None, vec![]))]);
         let diffs = AccountStateDiff::collect(&bundle);
         assert_eq!(diffs[0].balance, Some(U256::ZERO));
+    }
+
+    #[tokio::test]
+    async fn skips_state_diff_collection_when_inactive() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        use base_common_consensus::{BaseBlock, BasePrimitives};
+        use reth_execution_types::{Chain, ExecutionOutcome};
+        use reth_primitives_traits::RecoveredBlock;
+        use tokio::sync::broadcast;
+
+        #[derive(Clone)]
+        struct SpyPool {
+            active: Arc<AtomicBool>,
+            invalidations: Arc<AtomicUsize>,
+        }
+
+        impl StateDiffInvalidation for SpyPool {
+            fn invalidate_from_state_diff(
+                &self,
+                _diffs: &[AccountStateDiff],
+                _committed_block: u64,
+            ) -> usize {
+                self.invalidations.fetch_add(1, Ordering::SeqCst);
+                0
+            }
+
+            fn invalidate_all_tracked(&self, _cause: InvalidationCause) -> usize {
+                0
+            }
+
+            fn state_diff_active(&self) -> bool {
+                self.active.load(Ordering::SeqCst)
+            }
+        }
+
+        let active = Arc::new(AtomicBool::new(false));
+        let invalidations = Arc::new(AtomicUsize::new(0));
+        let pool =
+            SpyPool { active: Arc::clone(&active), invalidations: Arc::clone(&invalidations) };
+        let (tx, rx) = broadcast::channel::<CanonStateNotification<BasePrimitives>>(4);
+        let task = tokio::spawn(maintain_state_diff_invalidation(pool, BroadcastStream::new(rx)));
+
+        let address = Address::repeat_byte(9);
+        let changed_bundle = bundle(vec![(address, account(None, Some(info(42, 1)), vec![]))]);
+        let make_notif = || {
+            let block = RecoveredBlock::<BaseBlock>::default();
+            let outcome = ExecutionOutcome::new(changed_bundle.clone(), Vec::new(), 0, Vec::new());
+            CanonStateNotification::Commit {
+                new: Arc::new(Chain::new(vec![block], outcome, Default::default())),
+            }
+        };
+
+        tx.send(make_notif()).unwrap();
+        tokio::task::yield_now().await;
+        // Toggle active=true and send a second commit so we synchronize on task progress.
+        active.store(true, Ordering::SeqCst);
+        tx.send(make_notif()).unwrap();
+        drop(tx);
+        task.await.unwrap();
+
+        // Only the second commit (when active == true) should have triggered invalidation.
+        assert_eq!(invalidations.load(Ordering::SeqCst), 1);
     }
 }

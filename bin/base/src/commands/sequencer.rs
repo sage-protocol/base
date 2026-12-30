@@ -14,7 +14,7 @@ use base_consensus_cli::{
 use base_consensus_engine::{EngineEndpoint, InMemoryTransport};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_cli::{
-    ExecutionNodeConfigArgs, StandardBaseRethNode, chainspec::chain_value_parser,
+    EngineRuntime, ExecutionNodeConfigArgs, StandardBaseRethNode, chainspec::chain_value_parser,
 };
 use base_node_runner::BaseNodeRunner;
 use base_observability_events::{GlobalTransactionEventWriter, TransactionEventGate};
@@ -25,7 +25,6 @@ use base_txpool_rpc::{
 };
 use base_upgrade_signal::UpgradeSignalStartupMode;
 use clap::Args;
-use reth_cli_runner::CliRunner;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -112,7 +111,7 @@ impl SequencerCommand {
         let gas_limit_config = builder_config.gas_limit_config.clone();
         let manifest_precheck_enabled = builder_config.manifest_precheck_enabled;
 
-        CliRunner::try_default_runtime()?.run_command_until_exit(|ctx| async move {
+        EngineRuntime::try_cli_runner(&execution.engine)?.run_command_until_exit(|ctx| async move {
             // Lives until the node stops; dropping it stops the leadership polling.
             let _leadership_probe = leadership_config
                 .map(|config| SequencerLeadershipProbe::spawn(config, transaction_event_gate))
