@@ -14,7 +14,7 @@ static ALLOC: reth_cli_util::allocator::Allocator = reth_cli_util::allocator::ne
 #[unsafe(export_name = "malloc_conf")]
 static MALLOC_CONF: &[u8] = b"prof:true,prof_active:true,lg_prof_sample:19\0";
 
-#[cfg(all(feature = "jemalloc", not(feature = "jemalloc-prof"), unix))]
+#[cfg(all(feature = "jemalloc", not(feature = "jemalloc-prof"), target_os = "linux"))]
 #[unsafe(export_name = "malloc_conf")]
 static MALLOC_CONF: &[u8] = b"dirty_decay_ms:500,muzzy_decay_ms:0,background_thread:true,max_background_threads:1,thp:never,oversize_threshold:1048576\0";
 
