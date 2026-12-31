@@ -16,8 +16,9 @@ use base_common_genesis::RollupConfig;
 use base_consensus_derive::ChainProvider;
 use base_consensus_disc::LocalNode;
 use base_consensus_gossip::{
-    ConnectionLimitsConfig, DEFAULT_MAX_IDENTIFY_PEERSTORE_PEERS,
-    DEFAULT_MAX_PENDING_OUTGOING_CONNECTIONS, DEFAULT_PENDING_DIAL_TIMEOUT, GaterConfig,
+    ConnectionLimitsConfig, DEFAULT_GOSSIP_DUPLICATE_CACHE_SECS, DEFAULT_GOSSIP_HISTORY_LENGTH,
+    DEFAULT_MAX_IDENTIFY_PEERSTORE_PEERS, DEFAULT_MAX_PENDING_OUTGOING_CONNECTIONS,
+    DEFAULT_PENDING_DIAL_TIMEOUT, GaterConfig, MAX_OUTBOUND_QUEUE,
 };
 use base_consensus_node::NetworkConfig;
 use base_consensus_peers::{
@@ -145,6 +146,30 @@ pub struct P2PNetworkArgs {
         env = "BASE_NODE_P2P_GOSSIP_FLOOD_PUBLISH"
     )]
     pub gossip_flood_publish: bool,
+    /// Maximum non-priority `GossipSub` outbound queue length per peer (16..=4096).
+    #[arg(
+        long = "p2p.gossip.outbound-queue",
+        default_value_t = MAX_OUTBOUND_QUEUE as u16,
+        env = "BASE_NODE_P2P_GOSSIP_OUTBOUND_QUEUE",
+        value_parser = clap::value_parser!(u16).range(16..=4096)
+    )]
+    pub gossip_outbound_queue: u16,
+    /// `GossipSub` message cache history length in heartbeat ticks (3..=1024).
+    #[arg(
+        long = "p2p.gossip.history-length",
+        default_value_t = DEFAULT_GOSSIP_HISTORY_LENGTH as u16,
+        env = "BASE_NODE_P2P_GOSSIP_HISTORY_LENGTH",
+        value_parser = clap::value_parser!(u16).range(3..=1024)
+    )]
+    pub gossip_history_length: u16,
+    /// `GossipSub` duplicate message cache TTL in seconds (10..=86400).
+    #[arg(
+        long = "p2p.gossip.duplicate-cache-secs",
+        default_value_t = DEFAULT_GOSSIP_DUPLICATE_CACHE_SECS,
+        env = "BASE_NODE_P2P_GOSSIP_DUPLICATE_CACHE_SECS",
+        value_parser = clap::value_parser!(u64).range(10..=86_400)
+    )]
+    pub gossip_duplicate_cache_secs: u64,
     /// Sets P2P peer scoring. Use Light (the default) in production. Off is unsupported in
     /// production and intended only for debugging.
     #[arg(long = "p2p.scoring", default_value = "light", env = "BASE_NODE_P2P_SCORING")]
@@ -649,6 +674,9 @@ impl P2PArgs {
             .mesh_n_high(self.gossip_mesh_dhi)
             .gossip_lazy(self.gossip_mesh_dlazy)
             .flood_publish(self.gossip_flood_publish)
+            .connection_handler_queue_len(usize::from(self.gossip_outbound_queue))
+            .history_length(usize::from(self.gossip_history_length))
+            .duplicate_cache_time(Duration::from_secs(self.gossip_duplicate_cache_secs))
             .build()
             .map_err(|e| eyre::eyre!("Failed to build gossip config: {e}"))?;
 
@@ -1627,5 +1655,41 @@ mod tests {
         // Test that invalid hostnames return an error
         let result = resolve_host("this-hostname-definitely-does-not-exist.invalid");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_p2p_args_gossip_memory_bounds() {
+        let defaults = P2PArgs::parse_from(["test"]);
+        assert_eq!(defaults.gossip_outbound_queue, MAX_OUTBOUND_QUEUE as u16);
+        assert_eq!(defaults.gossip_history_length, DEFAULT_GOSSIP_HISTORY_LENGTH as u16);
+        assert_eq!(defaults.gossip_duplicate_cache_secs, DEFAULT_GOSSIP_DUPLICATE_CACHE_SECS);
+
+        let custom = P2PArgs::parse_from([
+            "test",
+            "--p2p.gossip.outbound-queue",
+            "32",
+            "--p2p.gossip.history-length",
+            "6",
+            "--p2p.gossip.duplicate-cache-secs",
+            "30",
+        ]);
+        assert_eq!(custom.gossip_outbound_queue, 32);
+        assert_eq!(custom.gossip_history_length, 6);
+        assert_eq!(custom.gossip_duplicate_cache_secs, 30);
+
+        // Below-minimum rejections.
+        assert!(P2PArgs::try_parse_from(["test", "--p2p.gossip.outbound-queue", "8"]).is_err());
+        assert!(P2PArgs::try_parse_from(["test", "--p2p.gossip.history-length", "2"]).is_err());
+        assert!(
+            P2PArgs::try_parse_from(["test", "--p2p.gossip.duplicate-cache-secs", "5"]).is_err()
+        );
+
+        // Above-maximum rejections (prevent OOM / Instant::checked_add overflow).
+        assert!(P2PArgs::try_parse_from(["test", "--p2p.gossip.outbound-queue", "4097"]).is_err());
+        assert!(P2PArgs::try_parse_from(["test", "--p2p.gossip.history-length", "1025"]).is_err());
+        assert!(
+            P2PArgs::try_parse_from(["test", "--p2p.gossip.duplicate-cache-secs", "86401"])
+                .is_err()
+        );
     }
 }

@@ -65,8 +65,15 @@ const DOMAIN_INVALID_SNAPPY: [u8; 4] = [0x0, 0x0, 0x0, 0x0];
 /// Domain tag for valid snappy messages in gossip message IDs.
 const DOMAIN_VALID_SNAPPY: [u8; 4] = [0x1, 0x0, 0x0, 0x0];
 
+/// Default gossipsub message cache history length (in heartbeat ticks).
+pub const DEFAULT_GOSSIP_HISTORY_LENGTH: usize = 12;
+
+/// Default gossipsub duplicate message cache TTL in seconds.
+pub const DEFAULT_GOSSIP_DUPLICATE_CACHE_SECS: u64 = 120;
+
 // Larger messages use a temporary buffer so they cannot raise the retained memory per thread.
-const MAX_RETAINED_SNAPPY_BYTES: usize = 1 << 20;
+// 256 KiB covers typical L2 gossip blocks while reducing retained per-thread RSS by 4x vs 1 MiB.
+const MAX_RETAINED_SNAPPY_BYTES: usize = 256 << 10;
 
 thread_local! {
     static MESSAGE_ID_SNAPPY_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -180,11 +187,11 @@ pub fn default_config_builder() -> ConfigBuilder {
         .gossip_lazy(DEFAULT_MESH_DLAZY)
         .heartbeat_interval(GOSSIP_HEARTBEAT)
         .fanout_ttl(Duration::from_secs(60))
-        .history_length(12)
+        .history_length(DEFAULT_GOSSIP_HISTORY_LENGTH)
         .history_gossip(3)
         .flood_publish(false)
         .max_transmit_size(MAX_GOSSIP_SIZE)
-        .duplicate_cache_time(Duration::from_secs(120))
+        .duplicate_cache_time(Duration::from_secs(DEFAULT_GOSSIP_DUPLICATE_CACHE_SECS))
         .connection_handler_queue_len(MAX_OUTBOUND_QUEUE)
         .validation_mode(libp2p::gossipsub::ValidationMode::Anonymous)
         .validate_messages()

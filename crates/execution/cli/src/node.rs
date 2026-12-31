@@ -25,6 +25,10 @@ use crate::{MeteringArgs, RpcStandardNodeArgs, ShadowIndexerArgs, StandardNodeAr
 
 const DEFAULT_BASE_MAX_INBOUND_EL_PEERS: usize = 80;
 const DEFAULT_BASE_MAX_OUTBOUND_EL_PEERS: usize = 80;
+const LOW_CPU_CORE_THRESHOLD: usize = 4;
+const LOW_CPU_MIN_BLOCKING_IO_REQUESTS: usize = 8;
+const LOW_CPU_CROSS_BLOCK_CACHE_SIZE_MB: usize = 64;
+const LOW_CPU_PERSISTENCE_THRESHOLD: u64 = 16;
 
 /// Helpers for building a Reth [`RuntimeConfig`] and [`CliRunner`] from parsed [`EngineArgs`].
 #[derive(Debug, Clone, Copy)]
@@ -46,12 +50,7 @@ impl EngineRuntime {
         ) = match engine.cpu_cores {
             Some(cores) => {
                 let n = cores.get();
-                (
-                    Some(n.min(16)),
-                    Some(n.min(4)),
-                    engine.prewarming_threads.or(Some(n)),
-                    Some(n),
-                )
+                (Some(n.min(16)), Some(n.min(4)), engine.prewarming_threads.or(Some(n)), Some(n))
             }
             None => (None, None, engine.prewarming_threads, None),
         };
@@ -201,11 +200,56 @@ impl ExecutionNodeConfigArgs {
 
         node_config.network.max_inbound_peers.get_or_insert(DEFAULT_BASE_MAX_INBOUND_EL_PEERS);
         node_config.network.max_outbound_peers.get_or_insert(DEFAULT_BASE_MAX_OUTBOUND_EL_PEERS);
+        Self::apply_low_cpu_defaults(&mut node_config);
 
         ExecutionNodeRuntimeConfig {
             node_config,
             with_unused_ports,
             upgrade_signal_startup: UpgradeSignalStartupMode::ReadAndApply,
+        }
+    }
+
+    /// Bounds concurrent RPC blocking-IO permits (`8..=16` for 1..=4 cores) and engine in-memory
+    /// cache/persistence defaults when `--cpu-cores <= 4`.
+    ///
+    /// Because these Reth CLI fields are non-optional values rather than `Option<T>`, this uses an
+    /// equality-to-default heuristic: values matching the active default are bounded, while any
+    /// non-default explicit override is preserved.
+    fn apply_low_cpu_defaults(node_config: &mut NodeConfig<BaseChainSpec>) {
+        let Some(cores) = node_config.engine.cpu_cores else {
+            return;
+        };
+        if cores.get() > LOW_CPU_CORE_THRESHOLD {
+            return;
+        }
+
+        let default_rpc = RpcServerArgs::default();
+        if node_config.rpc.rpc_max_blocking_io_requests == default_rpc.rpc_max_blocking_io_requests
+        {
+            node_config.rpc.rpc_max_blocking_io_requests =
+                cores.get().saturating_mul(4).max(LOW_CPU_MIN_BLOCKING_IO_REQUESTS);
+        }
+
+        let default_engine = EngineArgs::default();
+        if node_config.engine.cross_block_cache_size == default_engine.cross_block_cache_size {
+            node_config.engine.cross_block_cache_size =
+                LOW_CPU_CROSS_BLOCK_CACHE_SIZE_MB.min(default_engine.cross_block_cache_size);
+        }
+
+        let min_valid_persistence = if node_config.engine.num_state_masking_blocks() == 0 {
+            node_config.engine.memory_block_buffer_target()
+        } else {
+            node_config
+                .engine
+                .num_state_masking_blocks()
+                .saturating_add(node_config.engine.memory_block_buffer_target())
+                .saturating_add(1)
+        };
+        let target_persistence = LOW_CPU_PERSISTENCE_THRESHOLD.max(min_valid_persistence);
+        if node_config.engine.persistence_threshold == default_engine.persistence_threshold
+            && target_persistence < node_config.engine.persistence_threshold
+        {
+            node_config.engine.persistence_threshold = target_persistence;
         }
     }
 }
@@ -578,6 +622,106 @@ mod tests {
         assert_eq!(config.rayon.proof_account_worker_threads, None);
         assert_eq!(config.rayon.prewarming_threads, None);
         assert_eq!(config.rayon.cpu_threads, None);
+    }
+
+    #[test]
+    fn low_cpu_cores_bounds_blocking_io_and_engine_caches() {
+        let args = CommandParser::<ExecutionNodeConfigArgs>::parse_from([
+            "reth",
+            "--cpu-cores",
+            "2",
+            "--engine.num-state-masking-blocks",
+            "0",
+        ])
+        .args;
+
+        let runtime = args.into_runtime_config(Arc::new(BaseChainSpec::devnet()));
+        assert_eq!(runtime.node_config.rpc.rpc_max_blocking_io_requests, 8);
+        assert_eq!(runtime.node_config.engine.cross_block_cache_size, 64);
+        assert!(runtime.node_config.engine.persistence_threshold <= 16);
+        runtime.node_config.engine.validate().expect("low-cpu engine config must validate");
+    }
+
+    #[test]
+    fn low_cpu_cores_preserves_explicit_overrides() {
+        let args = CommandParser::<ExecutionNodeConfigArgs>::parse_from([
+            "reth",
+            "--cpu-cores",
+            "2",
+            "--rpc.max-blocking-io-requests",
+            "24",
+            "--engine.cross-block-cache-size",
+            "128",
+            "--engine.persistence-threshold",
+            "32",
+        ])
+        .args;
+
+        let runtime = args.into_runtime_config(Arc::new(BaseChainSpec::devnet()));
+        assert_eq!(runtime.node_config.rpc.rpc_max_blocking_io_requests, 24);
+        assert_eq!(runtime.node_config.engine.cross_block_cache_size, 128);
+        assert_eq!(runtime.node_config.engine.persistence_threshold, 32);
+    }
+
+    #[test]
+    fn high_or_unset_cpu_cores_keeps_upstream_defaults() {
+        let default_rpc = RpcServerArgs::default();
+        let default_engine = EngineArgs::default();
+
+        let unset = CommandParser::<ExecutionNodeConfigArgs>::parse_from(["reth"])
+            .args
+            .into_runtime_config(Arc::new(BaseChainSpec::devnet()));
+        assert_eq!(
+            unset.node_config.rpc.rpc_max_blocking_io_requests,
+            default_rpc.rpc_max_blocking_io_requests
+        );
+        assert_eq!(
+            unset.node_config.engine.cross_block_cache_size,
+            default_engine.cross_block_cache_size
+        );
+
+        let high =
+            CommandParser::<ExecutionNodeConfigArgs>::parse_from(["reth", "--cpu-cores", "8"])
+                .args
+                .into_runtime_config(Arc::new(BaseChainSpec::devnet()));
+        assert_eq!(
+            high.node_config.rpc.rpc_max_blocking_io_requests,
+            default_rpc.rpc_max_blocking_io_requests
+        );
+        assert_eq!(
+            high.node_config.engine.cross_block_cache_size,
+            default_engine.cross_block_cache_size
+        );
+    }
+
+    #[test]
+    fn low_cpu_cores_respects_state_masking_validation_invariant() {
+        let args = CommandParser::<ExecutionNodeConfigArgs>::parse_from([
+            "reth",
+            "--cpu-cores",
+            "2",
+            "--engine.num-state-masking-blocks",
+            "20",
+        ])
+        .args;
+
+        let runtime = args.into_runtime_config(Arc::new(BaseChainSpec::devnet()));
+        assert_eq!(runtime.node_config.engine.persistence_threshold, 26);
+        runtime.node_config.engine.validate().expect("state masking invariant must remain valid");
+    }
+
+    #[test]
+    fn low_cpu_cores_respects_default_state_masking_invariant() {
+        let args =
+            CommandParser::<ExecutionNodeConfigArgs>::parse_from(["reth", "--cpu-cores", "2"]).args;
+
+        let runtime = args.into_runtime_config(Arc::new(BaseChainSpec::devnet()));
+        assert_eq!(runtime.node_config.engine.persistence_threshold, 36);
+        runtime
+            .node_config
+            .engine
+            .validate()
+            .expect("default state masking invariant must remain valid");
     }
 }
 
