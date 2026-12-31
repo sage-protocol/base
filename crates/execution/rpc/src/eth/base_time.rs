@@ -2,7 +2,7 @@
 
 use std::{
     num::NonZeroUsize,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, PoisonError, RwLock},
 };
 
 use alloy_primitives::BlockHash;
@@ -16,14 +16,18 @@ use reth_storage_api::{BlockReader, errors::ProviderError};
 const BASE_TIME_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
 /// Cache of validated `BaseTime` timestamps keyed by block hash.
+///
+/// Read hits use `RwLock::read` + `LruCache::peek` to avoid exclusive write-lock contention under
+/// concurrent RPC reads, intentionally trading strict LRU recency updates for FIFO sliding-window
+/// eviction across the 256-block capacity.
 #[derive(Clone, Debug)]
 pub struct BaseTimeCache {
-    timestamps: Arc<Mutex<LruCache<BlockHash, Option<u64>>>>,
+    timestamps: Arc<RwLock<LruCache<BlockHash, Option<u64>>>>,
 }
 
 impl Default for BaseTimeCache {
     fn default() -> Self {
-        Self { timestamps: Arc::new(Mutex::new(LruCache::new(BASE_TIME_CACHE_CAPACITY))) }
+        Self { timestamps: Arc::new(RwLock::new(LruCache::new(BASE_TIME_CACHE_CAPACITY))) }
     }
 }
 
@@ -41,8 +45,12 @@ impl BaseTimeCache {
         T: BaseTransaction,
         Provider: BlockReader<Transaction = T>,
     {
-        if let Some(timestamp_ms) =
-            self.timestamps.lock().unwrap_or_else(PoisonError::into_inner).get(&block_hash).copied()
+        if let Some(timestamp_ms) = self
+            .timestamps
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .peek(&block_hash)
+            .copied()
         {
             return Ok(timestamp_ms);
         }
@@ -82,11 +90,20 @@ impl BaseTimeCache {
         block_timestamp: u64,
         transactions: &[T],
     ) -> Option<u64> {
+        if let Some(timestamp_ms) = self
+            .timestamps
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .peek(&block_hash)
+            .copied()
+        {
+            return timestamp_ms;
+        }
         let timestamp_ms =
             BaseTimeUpdateTx::extract_timestamp_ms(transactions, block_number, block_timestamp)
                 .ok();
         self.timestamps
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner)
             .put(block_hash, timestamp_ms);
         timestamp_ms
