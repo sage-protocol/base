@@ -38,9 +38,22 @@ impl EngineRuntime {
     /// `--engine.account-worker-count`, `--engine.prewarming-threads`, and
     /// `--cpu-cores`) configure the underlying runtime pools.
     pub fn config(engine: &EngineArgs) -> RuntimeConfig {
-        let (storage_threads, state_trie_overlay_worker_threads) = match engine.cpu_cores {
-            Some(cores) => (Some(cores.get().min(16)), Some(cores.get().min(4))),
-            None => (None, None),
+        let (
+            storage_threads,
+            state_trie_overlay_worker_threads,
+            prewarming_threads,
+            bal_streaming_threads,
+        ) = match engine.cpu_cores {
+            Some(cores) => {
+                let n = cores.get();
+                (
+                    Some(n.min(16)),
+                    Some(n.min(4)),
+                    engine.prewarming_threads.or(Some(n)),
+                    Some(n),
+                )
+            }
+            None => (None, None, engine.prewarming_threads, None),
         };
         let config = RuntimeConfig::default().with_rayon(RayonConfig {
             reserved_cpu_cores: engine.reserved_cpu_cores,
@@ -48,7 +61,8 @@ impl EngineRuntime {
             state_trie_overlay_worker_threads,
             proof_storage_worker_threads: engine.storage_worker_count,
             proof_account_worker_threads: engine.account_worker_count,
-            prewarming_threads: engine.prewarming_threads,
+            prewarming_threads,
+            bal_streaming_threads,
             ..Default::default()
         });
         if let Some(cpu_cores) = engine.cpu_cores {
@@ -579,15 +593,26 @@ mod engine_runtime_tests {
         let default_cfg = EngineRuntime::config(&engine);
         assert_eq!(default_cfg.rayon.storage_threads, None);
         assert_eq!(default_cfg.rayon.state_trie_overlay_worker_threads, None);
+        assert_eq!(default_cfg.rayon.prewarming_threads, None);
+        assert_eq!(default_cfg.rayon.bal_streaming_threads, None);
 
         engine.cpu_cores = NonZeroUsize::new(2);
         let low_cfg = EngineRuntime::config(&engine);
         assert_eq!(low_cfg.rayon.storage_threads, Some(2));
         assert_eq!(low_cfg.rayon.state_trie_overlay_worker_threads, Some(2));
+        assert_eq!(low_cfg.rayon.prewarming_threads, Some(2));
+        assert_eq!(low_cfg.rayon.bal_streaming_threads, Some(2));
+
+        engine.prewarming_threads = Some(6);
+        let override_cfg = EngineRuntime::config(&engine);
+        assert_eq!(override_cfg.rayon.prewarming_threads, Some(6));
+        engine.prewarming_threads = None;
 
         engine.cpu_cores = NonZeroUsize::new(32);
         let capped_cfg = EngineRuntime::config(&engine);
         assert_eq!(capped_cfg.rayon.storage_threads, Some(16));
         assert_eq!(capped_cfg.rayon.state_trie_overlay_worker_threads, Some(4));
+        assert_eq!(capped_cfg.rayon.prewarming_threads, Some(32));
+        assert_eq!(capped_cfg.rayon.bal_streaming_threads, Some(32));
     }
 }
