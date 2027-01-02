@@ -16,7 +16,7 @@ static MALLOC_CONF: &[u8] = b"prof:true,prof_active:true,lg_prof_sample:19\0";
 
 #[cfg(all(feature = "jemalloc", not(feature = "jemalloc-prof"), target_os = "linux"))]
 #[unsafe(export_name = "malloc_conf")]
-static MALLOC_CONF: &[u8] = b"dirty_decay_ms:500,muzzy_decay_ms:0,background_thread:true,max_background_threads:1,thp:never,oversize_threshold:1048576\0";
+static MALLOC_CONF: &[u8] = b"narenas:4,tcache_max:4096,dirty_decay_ms:500,muzzy_decay_ms:0,background_thread:true,max_background_threads:1,thp:never,oversize_threshold:1048576\0";
 
 fn main() {
     base_reth_cli::init_keccak_cache!();

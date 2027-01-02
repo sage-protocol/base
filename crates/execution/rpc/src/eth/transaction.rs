@@ -5,7 +5,7 @@ use std::{
     fmt::{Debug, Formatter},
     future::Future,
     num::NonZeroUsize,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, PoisonError, RwLock},
     time::Duration,
 };
 
@@ -247,7 +247,7 @@ where
 const DEPOSIT_INFO_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
 /// Deposit metadata of mined blocks keyed by block hash, then by transaction index.
-pub type DepositInfoCache = Arc<Mutex<LruCache<BlockHash, Arc<HashMap<u64, DepositInfo>>>>>;
+pub type DepositInfoCache = Arc<RwLock<LruCache<BlockHash, Arc<HashMap<u64, DepositInfo>>>>>;
 
 /// Base implementation of [`TxInfoMapper`].
 ///
@@ -275,7 +275,7 @@ impl<Provider> BaseTxInfoMapper<Provider> {
         Self {
             provider,
             base_time,
-            deposit_infos: Arc::new(Mutex::new(LruCache::new(DEPOSIT_INFO_CACHE_CAPACITY))),
+            deposit_infos: Arc::new(RwLock::new(LruCache::new(DEPOSIT_INFO_CACHE_CAPACITY))),
         }
     }
 }
@@ -305,6 +305,16 @@ where
             return Ok(self.provider.receipt_by_hash(tx_hash)?.as_ref().and_then(deposit_info));
         };
 
+        if let Some(deposits) = self
+            .deposit_infos
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .peek(&block_hash)
+            .cloned()
+        {
+            return Ok(deposits.get(&index).copied());
+        }
+
         if let Some(pending) = self
             .provider
             .pending_block_and_receipts()?
@@ -315,16 +325,6 @@ where
                 .receipts
                 .get(index as usize)
                 .and_then(deposit_info));
-        }
-
-        if let Some(deposits) = self
-            .deposit_infos
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&block_hash)
-            .cloned()
-        {
-            return Ok(deposits.get(&index).copied());
         }
 
         let Some(receipts) = self.provider.receipts_by_block(block_hash.into())? else {
@@ -338,7 +338,10 @@ where
                 .collect(),
         );
         let info = deposits.get(&index).copied();
-        self.deposit_infos.lock().unwrap_or_else(PoisonError::into_inner).put(block_hash, deposits);
+        self.deposit_infos
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .put(block_hash, deposits);
         Ok(info)
     }
 }
