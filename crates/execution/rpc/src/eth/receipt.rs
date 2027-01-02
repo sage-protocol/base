@@ -289,28 +289,29 @@ impl ReceiptFieldsBuilder {
         tx: &T,
         l1_block_info: &mut L1FeeParams,
     ) -> Result<Self, BaseEthApiError> {
-        let raw_tx = tx.encoded_2718();
         let timestamp = self.block_timestamp;
 
-        self.l1_fee = Some(
-            l1_block_info
-                .l1_tx_data_fee(chain_spec, timestamp, &raw_tx, tx.is_deposit())
-                .map_err(|_| BaseEthApiError::L1BlockFeeError)?
-                .saturating_to(),
-        );
-
-        // Deposit transactions are never posted to L1, so they consume no L1 data gas.
-        self.l1_data_gas = if tx.is_deposit() {
-            Some(0)
+        // Deposit transactions are never posted to L1, so they incur zero L1 fee and L1 data gas;
+        // avoid allocating and RLP-encoding `tx.encoded_2718()` on the deposit fast path.
+        if tx.is_deposit() {
+            self.l1_fee = Some(0);
+            self.l1_data_gas = Some(0);
         } else {
-            Some(
+            let raw_tx = tx.encoded_2718();
+            self.l1_fee = Some(
+                l1_block_info
+                    .l1_tx_data_fee(chain_spec, timestamp, &raw_tx, false)
+                    .map_err(|_| BaseEthApiError::L1BlockFeeError)?
+                    .saturating_to(),
+            );
+            self.l1_data_gas = Some(
                 l1_block_info
                     .l1_data_gas(chain_spec, timestamp, &raw_tx)
                     .map_err(|_| BaseEthApiError::L1BlockGasError)?
                     .saturating_add(l1_block_info.l1_fee_overhead.unwrap_or_default())
                     .saturating_to(),
-            )
-        };
+            );
+        }
 
         // Before Ecotone the deposit carries the Bedrock fee scalar, which receipts report as
         // `l1FeeScalar`; `l1BaseFeeScalar` is an Ecotone field and stays unset before it.

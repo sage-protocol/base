@@ -1,8 +1,10 @@
 //! Loads and formats Base block RPC response.
 
 use alloy_eips::BlockId;
+use base_common_chains::Upgrades;
 use base_common_consensus::BaseTransaction;
 use base_common_rpc_types::BaseHeaderResponse;
+use reth_chainspec::ChainSpecProvider;
 use reth_node_api::BlockBody;
 use reth_primitives_traits::{AlloyBlockHeader, NodePrimitives};
 use reth_rpc_eth_api::{
@@ -15,6 +17,7 @@ use crate::{BaseEthApi, BaseEthApiError, eth::RpcNodeCore};
 impl<N, Rpc> EthBlocks for BaseEthApi<N, Rpc>
 where
     N: RpcNodeCore,
+    N::Provider: ChainSpecProvider<ChainSpec: Upgrades>,
     BaseEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = BaseEthApiError>,
     <Self as EthApiTypes>::NetworkTypes: RpcTypes<Header = BaseHeaderResponse>,
@@ -28,12 +31,22 @@ where
         Self: FullEthApiTypes,
     {
         let Some(block) = self.recovered_block(block_id).await? else { return Ok(None) };
-        let timestamp_ms = self.base_time_cache().insert_from_transactions(
-            block.hash(),
-            block.number(),
-            block.timestamp(),
-            block.body().transactions(),
-        );
+        let timestamp_ms = if self
+            .inner
+            .eth_api
+            .provider()
+            .chain_spec()
+            .is_denim_active_at_timestamp(block.timestamp())
+        {
+            self.base_time_cache().insert_from_transactions(
+                block.hash(),
+                block.number(),
+                block.timestamp(),
+                block.body().transactions(),
+            )
+        } else {
+            None
+        };
         let mut header = self
             .converter()
             .convert_header(block.clone_sealed_header(), Some(block.rlp_length()))?;
@@ -50,12 +63,22 @@ where
         Self: FullEthApiTypes,
     {
         let Some(block) = self.recovered_block(block_id).await? else { return Ok(None) };
-        let timestamp_ms = self.base_time_cache().insert_from_transactions(
-            block.hash(),
-            block.number(),
-            block.timestamp(),
-            block.body().transactions(),
-        );
+        let timestamp_ms = if self
+            .inner
+            .eth_api
+            .provider()
+            .chain_spec()
+            .is_denim_active_at_timestamp(block.timestamp())
+        {
+            self.base_time_cache().insert_from_transactions(
+                block.hash(),
+                block.number(),
+                block.timestamp(),
+                block.body().transactions(),
+            )
+        } else {
+            None
+        };
         let mut block = block.clone_into_rpc_block(
             full.into(),
             |tx, tx_info| self.converter().fill(tx, tx_info),

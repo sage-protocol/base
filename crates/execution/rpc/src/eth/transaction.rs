@@ -349,7 +349,9 @@ where
 impl<T, Provider> TxInfoMapper<T> for BaseTxInfoMapper<Provider>
 where
     T: BaseTransaction + SignedTransaction,
-    Provider: BlockReader<Transaction = T> + ReceiptProvider<Receipt: DepositReceiptExt>,
+    Provider: BlockReader<Transaction = T>
+        + ReceiptProvider<Receipt: DepositReceiptExt>
+        + ChainSpecProvider<ChainSpec: Upgrades>,
 {
     type Out = BaseTransactionInfo;
     type Err = ProviderError;
@@ -361,9 +363,19 @@ where
 
         let block_timestamp_ms =
             match (tx_info.block_hash, tx_info.block_number, tx_info.block_timestamp) {
-                (Some(block_hash), Some(block_number), Some(block_timestamp)) => self
-                    .base_time
-                    .get::<T, _>(&self.provider, block_hash, block_number, block_timestamp)?,
+                (Some(block_hash), Some(block_number), Some(block_timestamp))
+                    if self
+                        .provider
+                        .chain_spec()
+                        .is_denim_active_at_timestamp(block_timestamp) =>
+                {
+                    self.base_time.get::<T, _>(
+                        &self.provider,
+                        block_hash,
+                        block_number,
+                        block_timestamp,
+                    )?
+                }
                 _ => None,
             };
 
@@ -373,10 +385,12 @@ where
 
 #[cfg(test)]
 mod tests {
-    use alloy_consensus::{Header, Receipt, Sealable};
+    use alloy_consensus::{BlockBody, Header, Receipt, Sealable};
     use base_common_consensus::{
         BaseBlock, BasePrimitives, BaseReceipt, BaseTxEnvelope, DepositReceipt, TxDeposit,
     };
+    use base_execution_chainspec::BaseChainSpec;
+    use base_protocol::BaseTimeUpdateTx;
     use reth_provider::test_utils::MockEthProvider;
     use rstest::rstest;
 
@@ -388,8 +402,9 @@ mod tests {
     fn mapper(
         deposit_nonce: Option<u64>,
         deposit_receipt_version: Option<u64>,
-    ) -> BaseTxInfoMapper<MockEthProvider<BasePrimitives>> {
-        let provider = MockEthProvider::<BasePrimitives>::new();
+    ) -> BaseTxInfoMapper<MockEthProvider<BasePrimitives, BaseChainSpec>> {
+        let provider = MockEthProvider::<BasePrimitives>::new()
+            .with_chain_spec(BaseChainSpec::devnet());
         provider.add_block(
             BLOCK_HASH,
             BaseBlock {
@@ -412,7 +427,7 @@ mod tests {
     }
 
     fn deposit_meta(
-        mapper: &BaseTxInfoMapper<MockEthProvider<BasePrimitives>>,
+        mapper: &BaseTxInfoMapper<MockEthProvider<BasePrimitives, BaseChainSpec>>,
         block_hash: B256,
         index: u64,
     ) -> DepositInfo {
@@ -462,5 +477,43 @@ mod tests {
         mapper.provider.receipts.lock().clear();
         assert_eq!(deposit_meta(&mapper, BLOCK_HASH, 1), expected);
         assert_eq!(deposit_meta(&mapper, BLOCK_HASH, 0), DepositInfo::default());
+    }
+
+    #[test]
+    fn try_map_skips_base_time_lookup_before_denim_and_extracts_after_denim() {
+        let timestamp = 1_793_901_600;
+        let l1_info: BaseTxEnvelope = TxDeposit::default().seal_slow().into();
+        let base_time_tx: BaseTxEnvelope =
+            BaseTimeUpdateTx::new(400).unwrap().into_deposit_tx(BLOCK_NUMBER).into();
+        let block = BaseBlock {
+            header: Header { number: BLOCK_NUMBER, timestamp, ..Default::default() },
+            body: BlockBody {
+                transactions: vec![l1_info.clone(), base_time_tx],
+                ..Default::default()
+            },
+        };
+        let tx_info = TransactionInfo {
+            block_hash: Some(BLOCK_HASH),
+            block_number: Some(BLOCK_NUMBER),
+            block_timestamp: Some(timestamp),
+            index: Some(0),
+            ..Default::default()
+        };
+
+        // Pre-Denim: skips BaseTimeCache completely and returns None.
+        let pre_provider = MockEthProvider::<BasePrimitives>::new()
+            .with_chain_spec(BaseChainSpec::devnet());
+        pre_provider.add_block(BLOCK_HASH, block.clone());
+        let pre_mapper = BaseTxInfoMapper::new(pre_provider, BaseTimeCache::default());
+        let pre_out = pre_mapper.try_map(&l1_info, tx_info).unwrap();
+        assert_eq!(pre_out.block_timestamp_ms, None);
+
+        // Post-Denim: extracts validated millisecond timestamp from block transactions.
+        let post_provider = MockEthProvider::<BasePrimitives>::new()
+            .with_chain_spec(BaseChainSpec::mainnet());
+        post_provider.add_block(BLOCK_HASH, block);
+        let post_mapper = BaseTxInfoMapper::new(post_provider, BaseTimeCache::default());
+        let post_out = post_mapper.try_map(&l1_info, tx_info).unwrap();
+        assert_eq!(post_out.block_timestamp_ms, Some(timestamp * 1_000 + 400));
     }
 }
