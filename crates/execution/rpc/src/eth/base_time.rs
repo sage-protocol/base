@@ -13,13 +13,13 @@ use reth_primitives_traits::BlockBody as _;
 use reth_storage_api::{BlockReader, errors::ProviderError};
 
 /// Number of blocks whose `BaseTime` timestamps are retained.
-const BASE_TIME_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+const BASE_TIME_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
 /// Cache of validated `BaseTime` timestamps keyed by block hash.
 ///
 /// Read hits use `RwLock::read` + `LruCache::peek` to avoid exclusive write-lock contention under
 /// concurrent RPC reads, intentionally trading strict LRU recency updates for FIFO sliding-window
-/// eviction across the 256-block capacity.
+/// eviction across the 4096-block capacity.
 #[derive(Clone, Debug)]
 pub struct BaseTimeCache {
     timestamps: Arc<RwLock<LruCache<BlockHash, Option<u64>>>>,

@@ -1,10 +1,14 @@
 //! Loads and formats Base receipt RPC response.
 
-use std::fmt::Debug;
+use std::{
+    fmt::Debug,
+    num::NonZeroUsize,
+    sync::{Arc, PoisonError, RwLock},
+};
 
 use alloy_consensus::{BlockHeader, Receipt, ReceiptWithBloom, TxReceipt};
 use alloy_eips::eip2718::Encodable2718;
-use alloy_primitives::Address;
+use alloy_primitives::{Address, BlockHash};
 use alloy_rpc_types_eth::{Log, TransactionReceipt};
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{BaseReceipt, BaseTransaction};
@@ -14,6 +18,7 @@ use base_common_rpc_types::{
     BaseLogResponse, BaseTransactionReceipt, L1BlockInfo, TransactionReceiptFields,
 };
 use base_execution_evm::RethL1BlockInfo;
+use lru::LruCache;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_node_api::{BlockBody, NodePrimitives};
 use reth_primitives_traits::{RecoveredBlock, SealedBlock, SealedHeaderFor};
@@ -35,17 +40,25 @@ where
 {
 }
 
+/// Number of blocks whose parsed [`L1FeeParams`] are retained by [`BaseReceiptConverter`].
+const L1_INFO_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+
 /// Converter for Base receipts.
 #[derive(Debug, Clone)]
 pub struct BaseReceiptConverter<Provider> {
     provider: Provider,
     base_time: BaseTimeCache,
+    l1_infos: Arc<RwLock<LruCache<BlockHash, L1FeeParams>>>,
 }
 
 impl<Provider> BaseReceiptConverter<Provider> {
     /// Creates a new [`BaseReceiptConverter`].
-    pub const fn new(provider: Provider, base_time: BaseTimeCache) -> Self {
-        Self { provider, base_time }
+    pub fn new(provider: Provider, base_time: BaseTimeCache) -> Self {
+        Self {
+            provider,
+            base_time,
+            l1_infos: Arc::new(RwLock::new(LruCache::new(L1_INFO_CACHE_CAPACITY))),
+        }
     }
 }
 
@@ -67,12 +80,17 @@ where
         _receipt: &N::Receipt,
         header: &SealedHeaderFor<N>,
     ) -> Result<Self::RpcLog, Self::Error> {
-        let block_timestamp_ms = self.base_time.get::<N::SignedTx, _>(
-            &self.provider,
-            header.hash(),
-            header.number(),
-            header.timestamp(),
-        )?;
+        let block_timestamp_ms =
+            if self.provider.chain_spec().is_denim_active_at_timestamp(header.timestamp()) {
+                self.base_time.get::<N::SignedTx, _>(
+                    &self.provider,
+                    header.hash(),
+                    header.number(),
+                    header.timestamp(),
+                )?
+            } else {
+                None
+            };
 
         Ok(BaseLogResponse { inner: log, block_timestamp_ms })
     }
@@ -81,9 +99,27 @@ where
         &self,
         inputs: Vec<ConvertReceiptInput<'_, N>>,
     ) -> Result<Vec<Self::RpcReceipt>, Self::Error> {
-        let Some(block_hash) = inputs.first().map(|r| r.meta.block_hash) else {
+        let Some(first_meta) = inputs.first().map(|r| r.meta) else {
             return Ok(Vec::new());
         };
+        let block_hash = first_meta.block_hash;
+
+        if let Some(l1_block_info) =
+            self.l1_infos.read().unwrap_or_else(PoisonError::into_inner).peek(&block_hash).copied()
+        {
+            let block_timestamp_ms =
+                if self.provider.chain_spec().is_denim_active_at_timestamp(first_meta.timestamp) {
+                    self.base_time.get::<N::SignedTx, _>(
+                        &self.provider,
+                        block_hash,
+                        first_meta.block_number,
+                        first_meta.timestamp,
+                    )?
+                } else {
+                    None
+                };
+            return self.build_receipts(inputs, l1_block_info, block_timestamp_ms);
+        }
 
         // Look the block up by the hash the receipt metadata was read from, not by number: a
         // reorg between the metadata read and this lookup would otherwise pair the receipt with
@@ -109,6 +145,34 @@ where
 }
 
 impl<Provider> BaseReceiptConverter<Provider> {
+    fn build_receipts<N>(
+        &self,
+        inputs: Vec<ConvertReceiptInput<'_, N>>,
+        mut l1_block_info: L1FeeParams,
+        block_timestamp_ms: Option<u64>,
+    ) -> Result<Vec<BaseTransactionReceipt>, BaseEthApiError>
+    where
+        Provider: ChainSpecProvider,
+        Provider::ChainSpec: Upgrades + EthChainSpec,
+        N: NodePrimitives<SignedTx: BaseTransaction, Receipt = BaseReceipt>,
+    {
+        let chain_spec = self.provider.chain_spec();
+        let mut receipts = Vec::with_capacity(inputs.len());
+
+        for input in inputs {
+            let mut receipt =
+                BaseReceiptBuilder::new(&chain_spec, input, &mut l1_block_info)?.build();
+            if block_timestamp_ms.is_some() {
+                for log in &mut receipt.inner.inner.receipt.as_receipt_mut().logs {
+                    log.block_timestamp_ms = block_timestamp_ms;
+                }
+            }
+            receipts.push(receipt);
+        }
+
+        Ok(receipts)
+    }
+
     fn convert_receipts_with_sealed_block<N>(
         &self,
         inputs: Vec<ConvertReceiptInput<'_, N>>,
@@ -119,39 +183,47 @@ impl<Provider> BaseReceiptConverter<Provider> {
         Provider::ChainSpec: Upgrades + EthChainSpec,
         N: NodePrimitives<SignedTx: BaseTransaction, Receipt = BaseReceipt>,
     {
-        let block_timestamp_ms = self.base_time.insert_from_transactions(
-            block.hash(),
-            block.header().number(),
-            block.header().timestamp(),
-            block.body().transactions(),
-        );
-        let mut l1_block_info = match base_execution_evm::extract_l1_info(block.body()) {
-            Ok(l1_block_info) => l1_block_info,
-            Err(err) => {
-                let genesis_number =
-                    self.provider.chain_spec().genesis().number.unwrap_or_default();
-                // If it is the genesis block (i.e. block number is 0), there is no L1 info, so
-                // we return an empty l1_block_info.
-                if block.header().number() == genesis_number {
-                    return Ok(vec![]);
+        let block_hash = block.hash();
+        let block_timestamp_ms = if self
+            .provider
+            .chain_spec()
+            .is_denim_active_at_timestamp(block.header().timestamp())
+        {
+            self.base_time.insert_from_transactions(
+                block_hash,
+                block.header().number(),
+                block.header().timestamp(),
+                block.body().transactions(),
+            )
+        } else {
+            None
+        };
+        let l1_block_info = if let Some(cached) =
+            self.l1_infos.read().unwrap_or_else(PoisonError::into_inner).peek(&block_hash).copied()
+        {
+            cached
+        } else {
+            let extracted = match base_execution_evm::extract_l1_info(block.body()) {
+                Ok(l1_block_info) => l1_block_info,
+                Err(err) => {
+                    let genesis_number =
+                        self.provider.chain_spec().genesis().number.unwrap_or_default();
+                    // If it is the genesis block (i.e. block number is 0), there is no L1 info, so
+                    // we return an empty l1_block_info.
+                    if block.header().number() == genesis_number {
+                        return Ok(vec![]);
+                    }
+                    return Err(err.into());
                 }
-                return Err(err.into());
-            }
+            };
+            self.l1_infos
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .put(block_hash, extracted);
+            extracted
         };
 
-        let mut receipts = Vec::with_capacity(inputs.len());
-
-        for input in inputs {
-            let mut receipt =
-                BaseReceiptBuilder::new(&self.provider.chain_spec(), input, &mut l1_block_info)?
-                    .build();
-            for log in &mut receipt.inner.inner.receipt.as_receipt_mut().logs {
-                log.block_timestamp_ms = block_timestamp_ms;
-            }
-            receipts.push(receipt);
-        }
-
-        Ok(receipts)
+        self.build_receipts(inputs, l1_block_info, block_timestamp_ms)
     }
 }
 
@@ -932,5 +1004,85 @@ mod tests {
             receipts[0].l1_block_info,
             TX_META_TX_1_OP_MAINNET_BLOCK_124665056.l1_block_info
         );
+
+        // Cached L1 fee context is reused by block hash without reloading the block.
+        converter.provider.blocks.lock().clear();
+        let cached = converter.convert_receipts(vec![input()]).unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].l1_block_info, TX_META_TX_1_OP_MAINNET_BLOCK_124665056.l1_block_info);
+    }
+
+    #[test]
+    fn convert_log_skips_base_time_lookup_before_denim() {
+        use alloy_primitives::LogData;
+        use alloy_rpc_types_eth::Log;
+        use reth_primitives_traits::SealedHeader;
+
+        let provider =
+            MockEthProvider::<BasePrimitives>::new().with_chain_spec(BaseChainSpec::mainnet());
+        let converter = BaseReceiptConverter::new(provider, BaseTimeCache::default());
+        let header = SealedHeader::seal_slow(Header {
+            number: 100,
+            timestamp: 1_700_000_000, // Pre-Denim on Base mainnet
+            ..Default::default()
+        });
+        let log = Log {
+            inner: alloy_primitives::Log {
+                address: Address::ZERO,
+                data: LogData::new_unchecked(vec![], Default::default()),
+            },
+            ..Default::default()
+        };
+        let receipt: BaseReceipt = BaseReceipt::Eip1559(Receipt::default());
+
+        let converted =
+            ReceiptConverter::<BasePrimitives>::convert_log(&converter, log, &receipt, &header)
+                .unwrap();
+        assert_eq!(converted.block_timestamp_ms, None);
+    }
+
+    #[test]
+    fn convert_log_resolves_base_time_after_denim() {
+        use alloy_consensus::Sealable;
+        use alloy_primitives::LogData;
+        use alloy_rpc_types_eth::Log;
+        use base_common_consensus::TxDeposit;
+        use base_protocol::BaseTimeUpdateTx;
+        use reth_primitives_traits::SealedHeader;
+
+        const DENIM_TS: u64 = 1_793_901_600;
+        const BLOCK_NUM: u64 = 42;
+        let header = SealedHeader::seal_slow(Header {
+            number: BLOCK_NUM,
+            timestamp: DENIM_TS,
+            ..Default::default()
+        });
+        let block = Block {
+            header: header.header().clone(),
+            body: BlockBody {
+                transactions: vec![
+                    TxDeposit::default().seal_slow().into(),
+                    BaseTimeUpdateTx::new(400).unwrap().into_deposit_tx(BLOCK_NUM).into(),
+                ],
+                ..Default::default()
+            },
+        };
+        let provider =
+            MockEthProvider::<BasePrimitives>::new().with_chain_spec(BaseChainSpec::mainnet());
+        provider.add_block(header.hash(), block);
+        let converter = BaseReceiptConverter::new(provider, BaseTimeCache::default());
+        let log = Log {
+            inner: alloy_primitives::Log {
+                address: Address::ZERO,
+                data: LogData::new_unchecked(vec![], Default::default()),
+            },
+            ..Default::default()
+        };
+        let receipt: BaseReceipt = BaseReceipt::Eip1559(Receipt::default());
+
+        let converted =
+            ReceiptConverter::<BasePrimitives>::convert_log(&converter, log, &receipt, &header)
+                .unwrap();
+        assert_eq!(converted.block_timestamp_ms, Some(DENIM_TS * 1_000 + 400));
     }
 }
