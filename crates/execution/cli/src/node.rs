@@ -1,6 +1,6 @@
 //! Chainless execution-node arguments and launch helpers.
 
-use std::{net::Ipv4Addr, path::PathBuf, sync::Arc};
+use std::{net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
 
 use base_execution_chainspec::BaseChainSpec;
 use base_node_runner::{BaseNodeBuilder, LaunchedBaseNode};
@@ -18,7 +18,7 @@ use reth_node_core::{
     version,
 };
 use reth_rpc_server_types::{LenientRpcModuleValidator, RpcModuleValidator};
-use reth_tasks::{RayonConfig, RuntimeBuildError, RuntimeConfig};
+use reth_tasks::{RayonConfig, RuntimeBuildError, RuntimeConfig, TokioConfig};
 use tracing::info;
 
 use crate::{MeteringArgs, RpcStandardNodeArgs, ShadowIndexerArgs, StandardNodeArgs};
@@ -29,6 +29,8 @@ const LOW_CPU_CORE_THRESHOLD: usize = 4;
 const LOW_CPU_MIN_BLOCKING_IO_REQUESTS: usize = 8;
 const LOW_CPU_CROSS_BLOCK_CACHE_SIZE_MB: usize = 64;
 const LOW_CPU_PERSISTENCE_THRESHOLD: u64 = 16;
+const LOW_CPU_TOKIO_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(2);
+const LOW_CPU_MIN_BLOCKING_TASKS: usize = 16;
 
 /// Helpers for building a Reth [`RuntimeConfig`] and [`CliRunner`] from parsed [`EngineArgs`].
 #[derive(Debug, Clone, Copy)]
@@ -47,14 +49,11 @@ impl EngineRuntime {
             state_trie_overlay_worker_threads,
             prewarming_threads,
             bal_streaming_threads,
-        ) = match engine.cpu_cores {
-            Some(cores) => {
-                let n = cores.get();
-                (Some(n.min(16)), Some(n.min(4)), engine.prewarming_threads.or(Some(n)), Some(n))
-            }
-            None => (None, None, engine.prewarming_threads, None),
-        };
-        let config = RuntimeConfig::default().with_rayon(RayonConfig {
+        ) = engine.cpu_cores.map_or((None, None, engine.prewarming_threads, None), |cores| {
+            let n = cores.get();
+            (Some(n.min(16)), Some(n.min(4)), engine.prewarming_threads.or(Some(n)), Some(n))
+        });
+        let mut rayon_config = RayonConfig {
             reserved_cpu_cores: engine.reserved_cpu_cores,
             storage_threads,
             state_trie_overlay_worker_threads,
@@ -63,11 +62,22 @@ impl EngineRuntime {
             prewarming_threads,
             bal_streaming_threads,
             ..Default::default()
-        });
+        };
+        let mut config = RuntimeConfig::default();
         if let Some(cpu_cores) = engine.cpu_cores {
-            config.with_cpu_cores(cpu_cores)
+            let cores = cpu_cores.get();
+            if cores <= LOW_CPU_CORE_THRESHOLD {
+                rayon_config.max_blocking_tasks =
+                    cores.saturating_mul(8).max(LOW_CPU_MIN_BLOCKING_TASKS);
+                config = config.with_tokio(TokioConfig::Owned {
+                    worker_threads: Some(cores),
+                    thread_keep_alive: LOW_CPU_TOKIO_THREAD_KEEP_ALIVE,
+                    thread_name: "tokio-rt",
+                });
+            }
+            config.with_rayon(rayon_config).with_cpu_cores(cpu_cores)
         } else {
-            config
+            config.with_rayon(rayon_config)
         }
     }
 
@@ -758,5 +768,68 @@ mod engine_runtime_tests {
         assert_eq!(capped_cfg.rayon.state_trie_overlay_worker_threads, Some(4));
         assert_eq!(capped_cfg.rayon.prewarming_threads, Some(32));
         assert_eq!(capped_cfg.rayon.bal_streaming_threads, Some(32));
+    }
+
+    #[test]
+    fn engine_runtime_config_bounds_tokio_keepalive_and_blocking_tasks_on_low_cpu() {
+        let upstream_default = RuntimeConfig::default();
+        let TokioConfig::Owned { thread_keep_alive: upstream_keep_alive, .. } =
+            upstream_default.tokio
+        else {
+            panic!("expected owned tokio config");
+        };
+
+        let default_cfg = EngineRuntime::config(&EngineArgs::default());
+        assert_eq!(
+            default_cfg.rayon.max_blocking_tasks,
+            upstream_default.rayon.max_blocking_tasks
+        );
+        assert!(matches!(
+            default_cfg.tokio,
+            TokioConfig::Owned {
+                worker_threads: None,
+                thread_keep_alive,
+                ..
+            } if thread_keep_alive == upstream_keep_alive
+        ));
+
+        let mut engine = EngineArgs { cpu_cores: NonZeroUsize::new(2), ..Default::default() };
+        let low_cfg = EngineRuntime::config(&engine);
+        assert_eq!(low_cfg.rayon.max_blocking_tasks, 16);
+        assert!(matches!(
+            low_cfg.tokio,
+            TokioConfig::Owned {
+                worker_threads: Some(2),
+                thread_keep_alive,
+                ..
+            } if thread_keep_alive == Duration::from_secs(2)
+        ));
+
+        engine.cpu_cores = NonZeroUsize::new(4);
+        let four_cfg = EngineRuntime::config(&engine);
+        assert_eq!(four_cfg.rayon.max_blocking_tasks, 32);
+        assert!(matches!(
+            four_cfg.tokio,
+            TokioConfig::Owned {
+                worker_threads: Some(4),
+                thread_keep_alive,
+                ..
+            } if thread_keep_alive == Duration::from_secs(2)
+        ));
+
+        engine.cpu_cores = NonZeroUsize::new(8);
+        let high_cfg = EngineRuntime::config(&engine);
+        assert_eq!(
+            high_cfg.rayon.max_blocking_tasks,
+            upstream_default.rayon.max_blocking_tasks
+        );
+        assert!(matches!(
+            high_cfg.tokio,
+            TokioConfig::Owned {
+                worker_threads: Some(8),
+                thread_keep_alive,
+                ..
+            } if thread_keep_alive == upstream_keep_alive
+        ));
     }
 }
